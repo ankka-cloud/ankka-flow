@@ -1,0 +1,105 @@
+# The ankka-flow operator: one Deployment in its own namespace, watching AnkkaFlow resources in
+# every namespace. The JVM reads this file from its classpath through a symlink into this directory.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ankka-flow
+  labels:
+    app.kubernetes.io/managed-by: ankka-flow
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ankka-flow-operator
+  namespace: ankka-flow
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ankka-flow-operator
+rules:
+  - apiGroups: [flow.ankka.cloud]
+    resources: [ankkaflows]
+    verbs: [get, list, watch, patch, update]
+  - apiGroups: [flow.ankka.cloud]
+    resources: [ankkaflows/status]
+    verbs: [get, update, patch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [secrets, serviceaccounts]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  # A Flink streamlet is a FlinkDeployment; whether the Flink operator is installed is its CRD.
+  - apiGroups: [flink.apache.org]
+    resources: [flinkdeployments]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    verbs: [get]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [get, list, watch, create, update, patch, delete]
+  # Its own events on pipelines, and the permission it grants each pipeline's service account
+  # (RBAC forbids granting what the grantor does not hold).
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+  # The Flink operator's JobException events on FlinkDeployments: how a job that cannot restore
+  # its state shows it.
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ankka-flow-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ankka-flow-operator
+subjects:
+  - kind: ServiceAccount
+    name: ankka-flow-operator
+    namespace: ankka-flow
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ankka-flow-operator
+  namespace: ankka-flow
+  labels:
+    app.kubernetes.io/name: ankka-flow-operator
+    app.kubernetes.io/managed-by: ankka-flow
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ankka-flow-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ankka-flow-operator
+    spec:
+      serviceAccountName: ankka-flow-operator
+      containers:
+        - name: operator
+          image: ankka-flow-operator:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: FLOW_KAFKA_CLUSTERS_NAMESPACE
+              value: ankka-flow
+            # The service account FlinkDeployments run as: the one the Flink operator's chart
+            # made, which holds the rights Kubernetes high availability needs.
+            - name: FLOW_FLINK_SERVICE_ACCOUNT
+              value: flink
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi

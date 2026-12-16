@@ -1,0 +1,375 @@
+name: release
+
+# A tag is a release. A tag with a hyphen (v0.5.0-rc.1) is a pre-release: it gets the release page and
+# the native `flow` binaries, and nothing else — no image reaches the registry, no artifact reaches
+# maven.ankka.cloud, no plugin reaches the marketplace, and the Homebrew formula is not touched, so what
+# `brew install` gives a reader is always a release, and the documentation site is not published.
+# `images`, `sdks`, `marketplace`, `homebrew` and `docs` are gated on the tag's name below; `release-page` and
+# `cli-native` run on every tag, and the publishing jobs do not wait on them.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  release-page:
+    # The tag's GitHub release, created here so that every `cli-native` leg has somewhere to upload
+    # to whichever finishes first. With the workflow's own token, as ankka's `cli` job does. A re-run
+    # of the workflow finds the release and leaves it. A pre-release tag is marked as one on GitHub.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "release $GITHUB_REF_NAME exists"
+          else
+            prerelease=()
+            [[ "$GITHUB_REF_NAME" == *-* ]] && prerelease=(--prerelease)
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "ankka-flow $version" --generate-notes "${prerelease[@]}"
+          fi
+
+  cli-native:
+    # The `flow` CLI as one executable per platform, needing no JVM: GraalVM's native-image over
+    # the same classpath `sbt cli/stage` lays out. native-image cannot cross-compile, so each platform
+    # builds on its own runner. Each binary is attached to the tag's release as
+    # ankka-flow-cli-<version>-<platform>.tar.gz (a tarball, so the executable bit survives the
+    # download) with a .sha256 beside it.
+    #
+    # The binary is held to the JVM build, not trusted: the CLI's own suite runs against it, and the
+    # smoke script asks it for each thing a native image can silently lose and compares every output
+    # byte for byte with the JVM build's.
+    needs: release-page
+    strategy:
+      # One platform's failure must not cancel the others: a re-run of the failed leg finishes the
+      # release, and the upload replaces rather than duplicates.
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04, not latest: the binary links the build machine's glibc, and an older one runs on
+          # more distributions. Alpine (musl) runs none of these.
+          - { platform: linux-x64, runner: ubuntu-22.04 }
+          - { platform: linux-arm64, runner: ubuntu-22.04-arm }
+          - { platform: macos-arm64, runner: macos-15 }
+          - { platform: macos-x64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write   # the release's assets, with the workflow's own token
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # dynver needs the tags: `flow version` is the release version
+      - uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: "25"
+          distribution: graalvm-community
+          cache: sbt
+          github-token: ${{ github.token }}
+      - uses: sbt/setup-sbt@v1
+      - name: The version comes from a clean tree, or not at all
+        run: |
+          git update-index -q --refresh
+          git diff-index --quiet HEAD -- || { echo "::error::${{ matrix.platform }}: working tree is dirty"; git status --porcelain; exit 1; }
+      - run: sbt cli/stage cli/GraalVMNativeImage/packageBin
+      - name: The CLI's suite, against the binary
+        run: sbt 'cli/test' -Dflow.cli.binary="$PWD/cli/target/graalvm-native-image/flow"
+      - name: Everything a native image can silently lose, compared with the JVM build
+        run: cli/native-smoke.sh cli/target/graalvm-native-image/flow "${GITHUB_REF_NAME#v}" cli/target/universal/stage/bin/flow
+      - name: Attach the binary to the tag's release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          archive="ankka-flow-cli-$version-${{ matrix.platform }}.tar.gz"
+          # From inside the directory, so the checksum line names the bare file and
+          # `shasum -a 256 -c` verifies it where it was downloaded. shasum, not sha256sum, because
+          # macOS runners carry only the first.
+          ( cd cli/target/graalvm-native-image \
+              && tar -czf "$archive" flow \
+              && shasum -a 256 "$archive" > "$archive.sha256" )
+          gh release upload "$GITHUB_REF_NAME" \
+            "cli/target/graalvm-native-image/$archive" \
+            "cli/target/graalvm-native-image/$archive.sha256" \
+            --clobber
+
+  homebrew:
+    # `flow` as a Homebrew formula: `brew install ankka-cloud/tap/ankka-flow`. The formula —
+    # canonical in homebrew/ here, with 0.0.0 in each url and a checksum of zeros per platform — installs
+    # the native build for the machine it runs on, so it waits for every leg of `cli-native` and
+    # takes each checksum from the .sha256 that leg published beside its tarball. It is then committed
+    # to ankka-cloud/homebrew-tap, the tap ankka's CLI ships through: the tap is cloned, the
+    # one file written, and an ordinary commit pushed — never a force push, which would erase the
+    # other formulae the tap holds.
+    #
+    # Needs `HOMEBREW_TAP_TOKEN`: a token with contents:write on homebrew-tap, because the workflow's
+    # own token has no access to another repository.
+    #
+    # A release tag only: a pre-release must not replace the formula every reader installs with one
+    # pointing at assets a rehearsal deletes.
+    needs: cli-native
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # With credentials persisted, git would use the workflow's own token for every github.com
+          # URL and the push below would authenticate as github-actions[bot] and be refused.
+          persist-credentials: false
+      - name: Write the formula and commit it to the tap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "$HOMEBREW_TAP_TOKEN" ] || { echo "::error::the secret HOMEBREW_TAP_TOKEN is not set: a token with contents:write on ankka-cloud/homebrew-tap"; exit 1; }
+          version="${GITHUB_REF_NAME#v}"
+          # The placeholders, by the same rule as the plugin's version: written here, never by the
+          # build, so no tracked file is dirtied during publish. The version is written into the
+          # urls, and nowhere else: Homebrew reads it from there. Each checksum line names its
+          # platform in a comment, which is what this matches on.
+          sed -i "/^ *url /s/0\.0\.0/$version/g" homebrew/Formula/ankka-flow.rb
+          mkdir -p "$RUNNER_TEMP/sums"
+          for platform in macos-arm64 macos-x64 linux-arm64 linux-x64; do
+            archive="ankka-flow-cli-$version-$platform.tar.gz"
+            gh release download "$GITHUB_REF_NAME" --pattern "$archive.sha256" --dir "$RUNNER_TEMP/sums" --clobber
+            sum="$(cut -d' ' -f1 "$RUNNER_TEMP/sums/$archive.sha256")"
+            [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::$archive.sha256 holds no checksum: '$sum'"; exit 1; }
+            sed -i "s/0\{64\}\(\" # $platform\)$/$sum\1/" homebrew/Formula/ankka-flow.rb
+          done
+          # A placeholder left behind is a formula that installs nothing on that platform.
+          if grep -n '0\{64\}' homebrew/Formula/ankka-flow.rb; then
+            echo "::error::a checksum placeholder survived"; exit 1
+          fi
+          [ "$(grep -c "^ *url .*/v$version/ankka-flow-cli-$version-" homebrew/Formula/ankka-flow.rb)" = 4 ] || { echo "::error::the version was not written into every url"; grep -n url homebrew/Formula/ankka-flow.rb; exit 1; }
+          remote="https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/ankka-cloud/homebrew-tap.git"
+          git clone --depth 1 "$remote" "$RUNNER_TEMP/tap"
+          cd "$RUNNER_TEMP/tap"
+          git config user.name "ankka-flow release"
+          git config user.email "release@ankka-flow.invalid"
+          mkdir -p Formula
+          # The one file that is ours. Every other file in the tap is another project's and is kept
+          # as found.
+          cp "$GITHUB_WORKSPACE/homebrew/Formula/ankka-flow.rb" Formula/ankka-flow.rb
+          git add Formula/ankka-flow.rb
+          # A re-run of one `cli-native` leg re-runs this job too; when the rebuilt binary's checksum
+          # is the one already in the tap there is nothing to commit, and that is success.
+          if git diff --cached --quiet; then
+            echo "the tap already holds ankka-flow $version with these checksums"; exit 0
+          fi
+          git commit -m "ankka-flow $version"
+          # Another project's release may have pushed between the clone and here: one rebase and retry.
+          git push origin HEAD:main || { git fetch --depth 1 origin main && git rebase origin/main && git push origin HEAD:main; }
+
+  images:
+    # A release tag only: a pre-release (a tag with a hyphen) publishes no image.
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push the operator and the sample's two images
+        env:
+          DOCKER_REPOSITORY: ghcr.io/ankka-cloud
+        run: |
+          sbt -Dflow.cluster.tests=off operator/docker:publish cartCleaner/docker:publish cartCounter/image
+          version="${GITHUB_REF_NAME#v}"
+          docker tag "sample-cart-counter:${version}" "ghcr.io/ankka-cloud/sample-cart-counter:${version}"
+          docker push "ghcr.io/ankka-cloud/sample-cart-counter:${version}"
+
+  sdks:
+    # The SDKs to https://maven.ankka.cloud at the release's version, built and signed once by
+    # `sbt ci-release` into a directory, which is then pushed to ankka-cloud/maven beside ankka's own
+    # artifacts: cloud.ankka:ankka-flow-descriptor_3 and ankka-flow-pekko-streams_3, for Scala 3.3 LTS
+    # on Java 21, and ankka-flow-flink and ankka-flow-flink-testkit, Java, for Flink's Java 17. Every
+    # other module skips publishing. The job ends when every file is served, and fails if one is not.
+    #
+    # Needs three secrets, the maintainer's to set:
+    #   PGP_SECRET          gpg --armor --export-secret-keys <id> | base64
+    #   PGP_PASSPHRASE      the key's passphrase
+    #   MAVEN_REPO_TOKEN    a token with contents:write on ankka-cloud/maven
+    # With the repository variable PUBLISH_TO_CENTRAL set to `true` the same files also go to Maven
+    # Central, which needs the portal's user token in SONATYPE_USERNAME and SONATYPE_PASSWORD.
+    #
+    # It waits for the images: a release whose sample images never reached the registry should not
+    # have its libraries published either. A published version never changes, so a re-run asks for it
+    # first and publishes only what is not there.
+    needs: images
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # dynver needs the tags: the artifact's version is the tag's
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - name: The version comes from a clean tree, or not at all
+        run: |
+          git update-index -q --refresh
+          git diff-index --quiet HEAD -- || { echo "::error::working tree is dirty; dynver would build a -SNAPSHOT, not a release"; git status --porcelain; exit 1; }
+      - name: Every secret the publishing needs is set
+        env:
+          PGP_SECRET: ${{ secrets.PGP_SECRET }}
+          PGP_PASSPHRASE: ${{ secrets.PGP_PASSPHRASE }}
+          MAVEN_REPO_TOKEN: ${{ secrets.MAVEN_REPO_TOKEN }}
+        run: |
+          for name in PGP_SECRET PGP_PASSPHRASE MAVEN_REPO_TOKEN; do
+            [ -n "${!name}" ] || { echo "::error::the secret $name is not set"; exit 1; }
+          done
+      - name: Is this version already published?
+        id: published
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          url="https://maven.ankka.cloud/cloud/ankka/ankka-flow-pekko-streams_3/$version/ankka-flow-pekko-streams_3-$version.pom"
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$url" || true)
+          echo "$url -> $code"
+          if [ "$code" = "200" ]; then
+            echo "::notice::$version is already on maven.ankka.cloud; not publishing it again"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+      # ci-release imports the key and runs publishSigned, which `flow.release.local` points at a
+      # directory (build.sbt), and then the command named here, whose default would upload to Central.
+      - name: Build and sign the release
+        if: steps.published.outputs.published != 'true'
+        env:
+          PGP_PASSPHRASE: ${{ secrets.PGP_PASSPHRASE }}
+          PGP_SECRET: ${{ secrets.PGP_SECRET }}
+          CI_SONATYPE_RELEASE: version
+        run: sbt "-Dflow.release.local=$RUNNER_TEMP/release" ci-release
+      - name: Publish to maven.ankka.cloud
+        if: steps.published.outputs.published != 'true'
+        env:
+          MAVEN_REPO_TOKEN: ${{ secrets.MAVEN_REPO_TOKEN }}
+        run: .github/maven-publish.sh "$RUNNER_TEMP/release" "ankka-flow ${GITHUB_REF_NAME#v}"
+      - name: Upload the same files to Maven Central
+        if: steps.published.outputs.published != 'true' && vars.PUBLISH_TO_CENTRAL == 'true'
+        env:
+          SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
+          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
+        run: .github/central-upload.sh "$RUNNER_TEMP/release" ankka-flow ankka-flow-pekko-streams_3 "${GITHUB_REF_NAME#v}"
+
+  marketplace:
+    # The Claude Code marketplace is ankka-cloud/ankka-marketplace, one plugin per project. This
+    # job clones it, replaces `plugins/ankka-flow/` with the rendered plugin, writes ankka-flow's entry
+    # into the manifest's `plugins` list without touching the others, and pushes an ordinary commit —
+    # never a force push, which would erase the other projects' plugins. The manifest's name, owner and
+    # description, and the README, are ankka's, published by ankka's own release. The plugin and the
+    # documentation site (the `docs` job) are both published by a release, so each holds the
+    # documentation of that release.
+    #
+    # Needs `MARKETPLACE_REPO_TOKEN`: a token with contents:write on ankka-marketplace, because the
+    # workflow's own token has no access to another repository.
+    #
+    # A release tag only: a pre-release (a tag with a hyphen) publishes no plugin.
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # With credentials persisted, git would use the workflow's own token for every github.com
+          # URL and the push below would authenticate as github-actions[bot] and be refused.
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      # The committed plugin must be the one the pages render to: a stale plugin is a failed release,
+      # not a stale marketplace.
+      - run: uv run --project tools/docs docs check
+      - run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          remote="https://x-access-token:${{ secrets.MARKETPLACE_REPO_TOKEN }}@github.com/ankka-cloud/ankka-marketplace.git"
+          # The plugin's version is the release whose documentation it carries: 0.0.0 in the tree,
+          # written here, so no tracked file is rewritten by the build.
+          sed -i "s/\"version\": \"0.0.0\"/\"version\": \"$version\"/" marketplace/plugins/ankka-flow/.claude-plugin/plugin.json
+          grep -n "\"version\": \"$version\"" marketplace/plugins/ankka-flow/.claude-plugin/plugin.json
+          # A full clone, not --depth 1: when another project's release lands between the clone and
+          # the push, the retry rebases, and git refuses to push a tag from a shallow clone across
+          # that boundary ("missing necessary objects"). The marketplace is small; its history is
+          # cheap.
+          git clone "$remote" "$RUNNER_TEMP/marketplace"
+          cd "$RUNNER_TEMP/marketplace"
+          git config user.name "ankka-flow release"
+          git config user.email "release@ankka-flow.invalid"
+          rm -rf plugins/ankka-flow
+          mkdir -p plugins
+          cp -R "$GITHUB_WORKSPACE/marketplace/plugins/ankka-flow" plugins/ankka-flow
+          # The entry is the plugin's own manifest, as the marketplace lists it; every other entry is
+          # another project's and is kept as found. The list is sorted so the file is the same
+          # whichever project released last.
+          entry="$(jq -c '{name, source: ("./plugins/" + .name), description, version}' plugins/ankka-flow/.claude-plugin/plugin.json)"
+          jq --argjson entry "$entry" \
+            '.plugins = ([.plugins[] | select(.name != $entry.name)] + [$entry] | sort_by(.name))' \
+            .claude-plugin/marketplace.json > "$RUNNER_TEMP/manifest.json"
+          mv "$RUNNER_TEMP/manifest.json" .claude-plugin/marketplace.json
+          jq . .claude-plugin/marketplace.json
+          git add -A
+          git commit -m "ankka-flow $version"
+          # Another project's release may have pushed since the clone; rebase onto it and try again.
+          for attempt in 1 2 3; do
+            git push "$remote" HEAD:main && break
+            [ "$attempt" = 3 ] && exit 1
+            git pull --rebase "$remote" main
+          done
+          git tag -f "ankka-flow-${GITHUB_REF_NAME}"
+          git push --force "$remote" "ankka-flow-${GITHUB_REF_NAME}"
+
+  docs:
+    # The documentation site (pages, llms.txt, llms-full.txt, raw Markdown per page, docs-index.json
+    # and latest.json naming this release as the newest) for the release just tagged, to GitHub
+    # Pages at https://flow.ankka.cloud/, a custom domain set in the repository's Pages settings with
+    # a DNS CNAME to the GitHub Pages host; Pages must be enabled with "GitHub Actions" as its source,
+    # once. Never from `main`: the pages describe what a reader can install. It waits for the SDKs
+    # because a release whose libraries were never published should not be documented as released.
+    #
+    # A release tag only: a pre-release (a tag with a hyphen) publishes no site.
+    needs: sdks
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # the tags: the pages name the release
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: "3.12"
+      - run: uv run --project tools/docs docs build --release "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: target/docs-site
+      - id: deploy
+        uses: actions/deploy-pages@v5
