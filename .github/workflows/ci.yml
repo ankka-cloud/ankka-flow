@@ -50,6 +50,7 @@ jobs:
             workflow: &workflow
               - '.github/workflows/ci.yml'
               - '.github/ci-coverage.py'
+              - '.github/actions/maven-central-mirror/**'   # every sbt job resolves through it
             # What the CLI is built from and what its suites read back out of the tree.
             cli-build: &cli-build
               - 'build.sbt'
@@ -159,6 +160,7 @@ jobs:
           java-version: '21'
           cache: sbt
       - uses: sbt/setup-sbt@v1
+      - uses: ./.github/actions/maven-central-mirror
       - run: >-
           sbt -Dflow.cluster.tests=off
           scalafmtCheckAll scalafmtSbtCheck compile test mutationCheck
@@ -185,6 +187,7 @@ jobs:
           cache: sbt
           github-token: ${{ github.token }}
       - uses: sbt/setup-sbt@v1
+      - uses: ./.github/actions/maven-central-mirror
       - run: >-
           sbt cli/stage cli/GraalVMNativeImage/packageBin
           "-Dflow.cli.binary=$PWD/cli/target/graalvm-native-image/flow" cli/test
