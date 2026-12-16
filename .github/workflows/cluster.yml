@@ -37,6 +37,7 @@ jobs:
           java-version: "21"
           cache: sbt
       - uses: sbt/setup-sbt@v1
+      - uses: ./.github/actions/maven-central-mirror
       # What the runner was short of, sampled for the whole suite, so a flaky failure can be told
       # from a starved runner: a table in the job's summary and the raw samples as an artifact.
       - name: Start sampling the runner

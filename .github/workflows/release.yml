@@ -75,6 +75,7 @@ jobs:
           cache: sbt
           github-token: ${{ github.token }}
       - uses: sbt/setup-sbt@v1
+      - uses: ./.github/actions/maven-central-mirror
       - name: The version comes from a clean tree, or not at all
         run: |
           git update-index -q --refresh
@@ -184,6 +185,7 @@ jobs:
           java-version: '21'
           cache: sbt
       - uses: sbt/setup-sbt@v1
+      - uses: ./.github/actions/maven-central-mirror
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -229,6 +231,7 @@ jobs:
           java-version: '21'
           cache: sbt
       - uses: sbt/setup-sbt@v1
+      - uses: ./.github/actions/maven-central-mirror
       - name: The version comes from a clean tree, or not at all
         run: |
           git update-index -q --refresh
