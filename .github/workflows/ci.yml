@@ -107,6 +107,7 @@ jobs:
             unchecked:
               # Run by a tag or a schedule; a change to one is proved by its next run.
               - '.github/workflows/release.yml'
+              - '.github/workflows/release-access.yml'   # release.yml's first job, and on demand
               - '.github/workflows/cluster.yml'
               - '.github/cluster-sampler.py'
               - '.github/central-upload.sh'
