@@ -5,7 +5,8 @@ name: release
 # maven.ankka.cloud, no plugin reaches the marketplace, and the Homebrew formula is not touched, so what
 # `brew install` gives a reader is always a release, and the documentation site is not published.
 # `images`, `sdks`, `marketplace`, `homebrew` and `docs` are gated on the tag's name below; `release-page` and
-# `cli-native` run on every tag, and the publishing jobs do not wait on them.
+# `cli-native` run on every tag, and the publishing jobs do not wait on them. Everything waits on `access`,
+# which a pre-release runs too, so a rehearsal also proves that the release can push.
 
 on:
   push:
@@ -16,10 +17,15 @@ permissions:
   packages: write
 
 jobs:
+  access:
+    # Before anything is published: the secrets are set and the app may push where this release pushes.
+    uses: ./.github/workflows/release-access.yml
+    secrets: inherit
   release-page:
     # The tag's GitHub release, created here so that every `cli-native` leg has somewhere to upload
     # to whichever finishes first. With the workflow's own token, as ankka's `cli` job does. A re-run
     # of the workflow finds the release and leaves it. A pre-release tag is marked as one on GitHub.
+    needs: access
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -112,8 +118,8 @@ jobs:
     # one file written, and an ordinary commit pushed — never a force push, which would erase the
     # other formulae the tap holds.
     #
-    # Needs `HOMEBREW_TAP_TOKEN`: a token with contents:write on homebrew-tap, because the workflow's
-    # own token has no access to another repository.
+    # It pushes as the ankka-release GitHub App (release-access.yml), because the workflow's own token has
+    # no access to another repository.
     #
     # A release tag only: a pre-release must not replace the formula every reader installs with one
     # pointing at assets a rehearsal deletes.
@@ -126,13 +132,21 @@ jobs:
           # With credentials persisted, git would use the workflow's own token for every github.com
           # URL and the push below would authenticate as github-actions[bot] and be refused.
           persist-credentials: false
+      - name: A token for ankka-cloud/homebrew-tap
+        id: token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ankka-cloud
+          repositories: homebrew-tap
+          permission-contents: write
       - name: Write the formula and commit it to the tap
         env:
           GH_TOKEN: ${{ github.token }}
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TOKEN: ${{ steps.token.outputs.token }}
         run: |
           set -euo pipefail
-          [ -n "$HOMEBREW_TAP_TOKEN" ] || { echo "::error::the secret HOMEBREW_TAP_TOKEN is not set: a token with contents:write on ankka-cloud/homebrew-tap"; exit 1; }
           version="${GITHUB_REF_NAME#v}"
           # The placeholders, by the same rule as the plugin's version: written here, never by the
           # build, so no tracked file is dirtied during publish. The version is written into the
@@ -152,7 +166,7 @@ jobs:
             echo "::error::a checksum placeholder survived"; exit 1
           fi
           [ "$(grep -c "^ *url .*/v$version/ankka-flow-cli-$version-" homebrew/Formula/ankka-flow.rb)" = 4 ] || { echo "::error::the version was not written into every url"; grep -n url homebrew/Formula/ankka-flow.rb; exit 1; }
-          remote="https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/ankka-cloud/homebrew-tap.git"
+          remote="https://x-access-token:${RELEASE_TOKEN}@github.com/ankka-cloud/homebrew-tap.git"
           git clone --depth 1 "$remote" "$RUNNER_TEMP/tap"
           cd "$RUNNER_TEMP/tap"
           git config user.name "ankka-flow release"
@@ -173,6 +187,7 @@ jobs:
 
   images:
     # A release tag only: a pre-release (a tag with a hyphen) publishes no image.
+    needs: access
     if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-24.04
     steps:
@@ -207,10 +222,10 @@ jobs:
     # on Java 21, and ankka-flow-flink and ankka-flow-flink-testkit, Java, for Flink's Java 17. Every
     # other module skips publishing. The job ends when every file is served, and fails if one is not.
     #
-    # Needs three secrets, the maintainer's to set:
+    # Needs three secrets, the organisation's, given to this repository:
     #   PGP_SECRET          gpg --armor --export-secret-keys <id> | base64
     #   PGP_PASSPHRASE      the key's passphrase
-    #   MAVEN_REPO_TOKEN    a token with contents:write on ankka-cloud/maven
+    #   RELEASE_APP_PRIVATE_KEY  the ankka-release GitHub App's key, which pushes to ankka-cloud/maven
     # With the repository variable PUBLISH_TO_CENTRAL set to `true` the same files also go to Maven
     # Central, which needs the portal's user token in SONATYPE_USERNAME and SONATYPE_PASSWORD.
     #
@@ -236,15 +251,6 @@ jobs:
         run: |
           git update-index -q --refresh
           git diff-index --quiet HEAD -- || { echo "::error::working tree is dirty; dynver would build a -SNAPSHOT, not a release"; git status --porcelain; exit 1; }
-      - name: Every secret the publishing needs is set
-        env:
-          PGP_SECRET: ${{ secrets.PGP_SECRET }}
-          PGP_PASSPHRASE: ${{ secrets.PGP_PASSPHRASE }}
-          MAVEN_REPO_TOKEN: ${{ secrets.MAVEN_REPO_TOKEN }}
-        run: |
-          for name in PGP_SECRET PGP_PASSPHRASE MAVEN_REPO_TOKEN; do
-            [ -n "${!name}" ] || { echo "::error::the secret $name is not set"; exit 1; }
-          done
       - name: Is this version already published?
         id: published
         run: |
@@ -267,10 +273,20 @@ jobs:
           PGP_SECRET: ${{ secrets.PGP_SECRET }}
           CI_SONATYPE_RELEASE: version
         run: sbt "-Dflow.release.local=$RUNNER_TEMP/release" ci-release
+      - name: A token for ankka-cloud/maven
+        id: token
+        if: steps.published.outputs.published != 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ankka-cloud
+          repositories: maven
+          permission-contents: write
       - name: Publish to maven.ankka.cloud
         if: steps.published.outputs.published != 'true'
         env:
-          MAVEN_REPO_TOKEN: ${{ secrets.MAVEN_REPO_TOKEN }}
+          MAVEN_REPO_TOKEN: ${{ steps.token.outputs.token }}
         run: .github/maven-publish.sh "$RUNNER_TEMP/release" "ankka-flow ${GITHUB_REF_NAME#v}"
       - name: Upload the same files to Maven Central
         if: steps.published.outputs.published != 'true' && vars.PUBLISH_TO_CENTRAL == 'true'
@@ -288,10 +304,11 @@ jobs:
     # documentation site (the `docs` job) are both published by a release, so each holds the
     # documentation of that release.
     #
-    # Needs `MARKETPLACE_REPO_TOKEN`: a token with contents:write on ankka-marketplace, because the
-    # workflow's own token has no access to another repository.
+    # It pushes as the ankka-release GitHub App (release-access.yml), because the workflow's own token has
+    # no access to another repository.
     #
     # A release tag only: a pre-release (a tag with a hyphen) publishes no plugin.
+    needs: access
     if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-24.04
     steps:
@@ -306,10 +323,21 @@ jobs:
       # The committed plugin must be the one the pages render to: a stale plugin is a failed release,
       # not a stale marketplace.
       - run: uv run --project tools/docs docs check
-      - run: |
+      - name: A token for ankka-cloud/ankka-marketplace
+        id: token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ankka-cloud
+          repositories: ankka-marketplace
+          permission-contents: write
+      - env:
+          RELEASE_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          remote="https://x-access-token:${{ secrets.MARKETPLACE_REPO_TOKEN }}@github.com/ankka-cloud/ankka-marketplace.git"
+          remote="https://x-access-token:${RELEASE_TOKEN}@github.com/ankka-cloud/ankka-marketplace.git"
           # The plugin's version is the release whose documentation it carries: 0.0.0 in the tree,
           # written here, so no tracked file is rewritten by the build.
           sed -i "s/\"version\": \"0.0.0\"/\"version\": \"$version\"/" marketplace/plugins/ankka-flow/.claude-plugin/plugin.json

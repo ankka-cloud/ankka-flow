@@ -83,8 +83,8 @@ Four skills are curated under `tools/docs/skill/`, one `SKILL.md` each, and rend
 `marketplace/plugins/ankka-flow/skills/`, which is committed and checked. The rendered plugin is what
 the ankka marketplace publishes as `ankka-flow`: on every tag, the release workflow clones the
 marketplace repository, replaces `plugins/ankka-flow/` and ankka-flow's entry in its manifest, and
-pushes, leaving every other project's plugin as it found it. It needs a `MARKETPLACE_REPO_TOKEN`
-secret with write access to `ankka-cloud/ankka-marketplace`.
+pushes, leaving every other project's plugin as it found it. It pushes as the
+`ankka-release` GitHub App, which has write access to `ankka-cloud/ankka-marketplace`.
 
 ## The site
 
